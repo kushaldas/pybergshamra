@@ -1124,6 +1124,23 @@ fn document_root_is_signature(document: &Bound<'_, PyAny>) -> bool {
     .unwrap_or(true)
 }
 
+/// Translate canonicalization exceptions raised by `pyuppsala.Document._stream_c14n`
+/// (such as `pyuppsala.XmlNamespaceError` for relative namespace URIs or
+/// `ValueError` for unsupported DTD/C14N inputs) into `pybergshamra`'s
+/// exception hierarchy (`BergshamraError`), while preserving existing
+/// `BergshamraError` subclasses, `TypeError`, and non-`Exception`
+/// `BaseException`s (e.g. `KeyboardInterrupt`).
+fn translate_stream_c14n_err(py: Python<'_>, err: PyErr) -> PyErr {
+    if err.is_instance_of::<crate::errors::BergshamraError>(py)
+        || err.is_instance_of::<PyTypeError>(py)
+        || !err.is_instance_of::<pyo3::exceptions::PyException>(py)
+    {
+        return err;
+    }
+    let detail = err.value(py).to_string();
+    to_pyerr(bergshamra_core::Error::Canonicalization(detail))
+}
+
 /// Verify the first `<Signature>` in a pyuppsala Document through owned XML.
 #[pyfunction]
 pub fn verify_document(
@@ -1132,6 +1149,10 @@ pub fn verify_document(
     document: &Bound<'_, PyAny>,
 ) -> PyResult<VerifyResult> {
     let rust_ctx = ctx.to_rust()?;
+    // Hold a shared per-document read guard across inspection and streaming
+    // (or snapshot capture) so a concurrent document signer cannot splice a
+    // new signature into the tree between inspection and C14N streaming.
+    let read_guard = crate::doclock::acquire_read(py, document);
 
     // Fast path A: native streaming C14N directly from pyuppsala's live
     // CompactTree/Mutable arena (parallelized across cores for large docs,
@@ -1191,12 +1212,15 @@ pub fn verify_document(
                         kwargs.set_item("skip_node_index", sig_node_idx)?;
                         let stream_call = stream_fn.call((sink.clone_ref(py),), Some(&kwargs));
                         let digest_res = finish_digest_channel(py, sink, handle);
+                        drop(read_guard);
                         let (_rns, _rmatch, _rxml, _stream_dup): (
                             Vec<(String, String)>,
                             bool,
                             bool,
                             Option<String>,
-                        ) = stream_call?.extract()?;
+                        ) = stream_call
+                            .map_err(|err| translate_stream_c14n_err(py, err))?
+                            .extract()?;
                         let scan = digest_res?;
                         if let Some(dup) = scan.duplicate_id {
                             return Err(to_pyerr(bergshamra_core::Error::XmlStructure(format!(
@@ -1223,6 +1247,7 @@ pub fn verify_document(
     // Fast path B: unmutated parsed pyuppsala.Document already retains its
     // exact UTF-8 source buffer -> zero serialization, single-pass streaming verify!
     if let Some(raw_xml) = try_raw_document_xml(document)? {
+        drop(read_guard);
         let result = py
             .detach(move || bergshamra_dsig::verify::verify(&rust_ctx, raw_xml.as_str()?))
             .map_err(to_pyerr)?;
@@ -1231,6 +1256,7 @@ pub fn verify_document(
 
     // Fallback: owned XML handoff (still uses single-pass streaming verify).
     let xml = document_xml(document)?;
+    drop(read_guard);
     let result = py
         .detach(move || bergshamra_dsig::verify::verify(&rust_ctx, xml.as_str()?))
         .map_err(to_pyerr)?;
@@ -1267,8 +1293,10 @@ pub fn verify_all_document(
     ctx: &DsigContext,
     document: &Bound<'_, PyAny>,
 ) -> PyResult<Vec<VerifyResult>> {
-    let xml = document_xml(document)?;
     let rust_ctx = ctx.to_rust()?;
+    let read_guard = crate::doclock::acquire_read(py, document);
+    let xml = document_xml(document)?;
+    drop(read_guard);
     let results = py
         .detach(move || bergshamra_dsig::verify::verify_all(&rust_ctx, xml.as_str()?))
         .map_err(to_pyerr)?;
@@ -1533,7 +1561,9 @@ pub fn sign_enveloped_document(
                     bool,
                     bool,
                     Option<String>,
-                ) = stream_call?.extract()?;
+                ) = stream_call
+                    .map_err(|err| translate_stream_c14n_err(py, err))?
+                    .extract()?;
                 let scan = digest_res?;
 
                 if let Some(dup) = scan.duplicate_id {

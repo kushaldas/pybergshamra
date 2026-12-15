@@ -2121,3 +2121,152 @@ class TestStreamingDocumentParity:
         assert pybergshamra.verify(verify_ctx, signed_xml).is_valid
         assert pybergshamra.verify_document(verify_ctx, doc).is_valid
         assert pybergshamra.verify_document(verify_ctx, pyuppsala.parse(signed_xml)).is_valid
+
+    def test_verify_document_holds_guard_between_inspect_and_stream(
+        self, rsa_private_key, rsa_cert_key
+    ):
+        """A concurrent sign_enveloped_document() must not mutate the tree
+        between verify_document()'s inspection and C14N streaming phases.
+        """
+        import threading
+        import time
+
+        sign_ctx = self._sign_ctx(rsa_private_key)
+        verify_ctx = self._verify_ctx(rsa_cert_key)
+
+        doc = pyuppsala.parse('<Root ID="r1"><Child>payload</Child></Root>')
+        pybergshamra.sign_enveloped_document(sign_ctx, doc, reference_id="r1")
+
+        entered_stream = threading.Event()
+        stream_finished = threading.Event()
+        signer_finished_before_stream = []
+        signer_errors = []
+
+        class RacingProxy:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+            def _stream_c14n(self, *args, **kwargs):
+                entered_stream.set()
+                # Give the concurrent signer thread a window to try splicing
+                # before streaming begins; doclock must block it until we finish.
+                time.sleep(0.05)
+                try:
+                    return self._inner._stream_c14n(*args, **kwargs)
+                finally:
+                    stream_finished.set()
+
+        proxy = RacingProxy(doc)
+
+        def concurrent_signer():
+            try:
+                assert entered_stream.wait(timeout=5.0)
+                pybergshamra.sign_enveloped_document(sign_ctx, proxy, reference_id="r1")
+                if not stream_finished.is_set():
+                    signer_finished_before_stream.append(True)
+            except BaseException as exc:  # pragma: no cover - surfaced below
+                signer_errors.append(exc)
+
+        t = threading.Thread(target=concurrent_signer)
+        t.start()
+        try:
+            res = pybergshamra.verify_document(verify_ctx, proxy)
+        finally:
+            t.join(timeout=10.0)
+
+        assert not t.is_alive(), "concurrent signer thread deadlocked"
+        assert signer_errors == []
+        assert signer_finished_before_stream == []
+        assert res.is_valid, res.reason
+        all_results = pybergshamra.verify_all_document(verify_ctx, doc)
+        assert len(all_results) == 2
+        assert all_results[0].is_valid, all_results[0].reason
+
+    def test_verify_document_concurrent_with_sign_enveloped_document(
+        self, rsa_private_key, rsa_cert_key
+    ):
+        """Real concurrent verify_document() and sign_enveloped_document() calls
+        on the same pyuppsala.Document never observe torn inspect/stream state.
+        """
+        import threading
+
+        sign_ctx = self._sign_ctx(rsa_private_key)
+        verify_ctx = self._verify_ctx(rsa_cert_key)
+
+        doc = pyuppsala.parse('<Root ID="r1"><Child>payload</Child></Root>')
+        pybergshamra.sign_enveloped_document(sign_ctx, doc, reference_id="r1")
+
+        barrier = threading.Barrier(5)
+        errors = []
+        verify_results = []
+
+        def signer():
+            try:
+                barrier.wait(timeout=5.0)
+                pybergshamra.sign_enveloped_document(sign_ctx, doc, reference_id="r1")
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        def verifier():
+            try:
+                barrier.wait(timeout=5.0)
+                for _ in range(5):
+                    verify_results.append(pybergshamra.verify_document(verify_ctx, doc))
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [threading.Thread(target=signer) for _ in range(2)] + [
+            threading.Thread(target=verifier) for _ in range(3)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=15.0)
+            assert not t.is_alive(), "worker thread deadlocked"
+
+        assert errors == []
+        assert len(verify_results) == 15
+        assert all(r.is_valid for r in verify_results), [
+            r.reason for r in verify_results if not r.is_valid
+        ]
+        all_results = pybergshamra.verify_all_document(verify_ctx, doc)
+        assert len(all_results) == 3
+        assert all_results[0].is_valid, all_results[0].reason
+
+    @pytest.mark.parametrize("reference_id", ["r1", None])
+    def test_relative_namespace_uri_raises_bergshamra_error_on_sign_document(
+        self, rsa_private_key, reference_id
+    ):
+        """Canonicalization failures from pyuppsala._stream_c14n (such as
+        relative namespace URIs) must raise BergshamraError, not leak
+        pyuppsala.XmlNamespaceError.
+        """
+        sign_ctx = self._sign_ctx(rsa_private_key)
+        xml = '<Root xmlns:p="relative" ID="r1"><p:Child>hi</p:Child></Root>'
+
+        with pytest.raises(BergshamraError, match="relative"):
+            pybergshamra.sign_enveloped_document(
+                sign_ctx, pyuppsala.parse(xml), reference_id=reference_id
+            )
+
+    def test_relative_namespace_uri_raises_bergshamra_error_on_verify_document(
+        self, rsa_private_key, rsa_cert_key
+    ):
+        """verify_document() translates pyuppsala streaming C14N errors for
+        relative namespace URIs into BergshamraError rather than propagating
+        pyuppsala.XmlNamespaceError.
+        """
+        sign_ctx = self._sign_ctx(rsa_private_key)
+        verify_ctx = self._verify_ctx(rsa_cert_key)
+        xml = '<Root xmlns:p="relative" ID="r1"><p:Child>hi</p:Child></Root>'
+        signed = pybergshamra.sign_enveloped(sign_ctx, xml, reference_id="r1")
+
+        with pytest.raises(BergshamraError, match="relative"):
+            pybergshamra.verify_document(verify_ctx, pyuppsala.parse(signed))
+
+        doc = self._mutate_document(pyuppsala.parse(signed))
+        with pytest.raises(BergshamraError, match="relative"):
+            pybergshamra.verify_document(verify_ctx, doc)
