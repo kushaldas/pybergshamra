@@ -1930,3 +1930,194 @@ class TestTrustedKeySet:
         result = self._verify([old, new], self._sign_with(2))
         assert result.is_valid
         assert result.key_info.key_name == "new"
+
+
+class TestStreamingDocumentParity:
+    """Regression tests keeping streaming document signing/verification in parity
+    with Bergshamra's DOM pipeline (first-signature semantics and ADR-0014 ID rules).
+    """
+
+    @staticmethod
+    def _sign_ctx(rsa_private_key, id_attrs=()):
+        mgr = KeysManager()
+        mgr.add_key(rsa_private_key)
+        ctx = DsigContext(mgr)
+        for attr in id_attrs:
+            ctx.add_id_attr(attr)
+        return ctx
+
+    @staticmethod
+    def _verify_ctx(rsa_cert_key, id_attrs=()):
+        mgr = KeysManager()
+        mgr.add_key(rsa_cert_key)
+        ctx = DsigContext(mgr)
+        for attr in id_attrs:
+            ctx.add_id_attr(attr)
+        return ctx
+
+    @staticmethod
+    def _mutate_document(doc):
+        """Force pyuppsala out of its raw-source buffer into live DOM mode."""
+        doc.discard_input()
+        return doc
+
+    @pytest.mark.parametrize(
+        "outer_xml",
+        [
+            '<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">'
+            "<Data>payload</Data>"
+            "</ds:Signature>",
+            '<Signature xmlns="http://www.w3.org/2000/09/xmldsig#">'
+            "<Data>payload</Data>"
+            "</Signature>",
+        ],
+    )
+    def test_verify_document_rejects_nested_signature_under_signature_root(
+        self, rsa_private_key, rsa_cert_key, outer_xml
+    ):
+        """When the root element is ds:Signature without SignedInfo,
+        verify_document must inspect it first (failing like verify()) rather
+        than selecting a valid nested ds:Signature child.
+        """
+        sign_ctx = self._sign_ctx(rsa_private_key)
+        verify_ctx = self._verify_ctx(rsa_cert_key)
+        signed = pybergshamra.sign_enveloped(sign_ctx, outer_xml)
+
+        with pytest.raises(BergshamraError, match="SignedInfo"):
+            pybergshamra.verify(verify_ctx, signed)
+
+        # Unmutated parsed pyuppsala.Document
+        with pytest.raises(BergshamraError, match="SignedInfo"):
+            pybergshamra.verify_document(verify_ctx, pyuppsala.parse(signed))
+
+        # Mutated / input-discarded live pyuppsala.Document
+        doc = self._mutate_document(pyuppsala.parse(signed))
+        with pytest.raises(BergshamraError, match="SignedInfo"):
+            pybergshamra.verify_document(verify_ctx, doc)
+
+    def test_verify_document_allows_non_dsig_signature_root(
+        self, rsa_private_key, rsa_cert_key
+    ):
+        """A root element named <Signature> outside the XML-DSig namespace is
+        not a DSig signature, so its child <ds:Signature> is verified normally.
+        """
+        sign_ctx = self._sign_ctx(rsa_private_key)
+        verify_ctx = self._verify_ctx(rsa_cert_key)
+        doc = pyuppsala.parse('<Signature xmlns="urn:example" ID="r1"><Data>hi</Data></Signature>')
+        pybergshamra.sign_enveloped_document(sign_ctx, doc, reference_id="r1")
+
+        assert pybergshamra.verify(verify_ctx, doc.to_xml()).is_valid
+        assert pybergshamra.verify_document(verify_ctx, doc).is_valid
+        assert pybergshamra.verify_document(verify_ctx, pyuppsala.parse(doc.to_xml())).is_valid
+
+    @pytest.mark.parametrize("reference_id", ["x", None])
+    def test_sign_enveloped_document_rejects_namespaced_duplicate_id(
+        self, rsa_private_key, reference_id
+    ):
+        """Root ID='x' and descendant w:Id='x' must fail with duplicate ID in
+        sign_enveloped_document(), matching sign_enveloped().
+        """
+        sign_ctx = self._sign_ctx(rsa_private_key)
+        xml = '<Root xmlns:w="urn:w" ID="x"><Child w:Id="x">hi</Child></Root>'
+
+        with pytest.raises(XmlError, match="duplicate ID: x"):
+            pybergshamra.sign_enveloped(sign_ctx, xml, reference_id=reference_id)
+
+        with pytest.raises(XmlError, match="duplicate ID: x"):
+            pybergshamra.sign_enveloped_document(
+                sign_ctx, pyuppsala.parse(xml), reference_id=reference_id
+            )
+
+        doc = self._mutate_document(pyuppsala.parse(xml))
+        with pytest.raises(XmlError, match="duplicate ID: x"):
+            pybergshamra.sign_enveloped_document(sign_ctx, doc, reference_id=reference_id)
+
+    @pytest.mark.parametrize("reference_id", ["x", None])
+    def test_verify_document_rejects_namespaced_duplicate_id(
+        self, rsa_private_key, rsa_cert_key, reference_id
+    ):
+        """Root ID='x' and descendant w:Id='x' must raise XmlError('duplicate ID: x')
+        in verify_document(), matching verify().
+        """
+        sign_ctx = self._sign_ctx(rsa_private_key)
+        verify_ctx = self._verify_ctx(rsa_cert_key)
+        clean_xml = '<Root xmlns:w="urn:w" ID="x"><Child>hi</Child></Root>'
+        signed = pybergshamra.sign_enveloped(sign_ctx, clean_xml, reference_id=reference_id)
+        with_dup = signed.replace("<Child>", '<Child w:Id="x">')
+
+        with pytest.raises(XmlError, match="duplicate ID: x"):
+            pybergshamra.verify(verify_ctx, with_dup)
+
+        with pytest.raises(XmlError, match="duplicate ID: x"):
+            pybergshamra.verify_document(verify_ctx, pyuppsala.parse(with_dup))
+
+        doc = self._mutate_document(pyuppsala.parse(with_dup))
+        with pytest.raises(XmlError, match="duplicate ID: x"):
+            pybergshamra.verify_document(verify_ctx, doc)
+
+    def test_verify_document_rejects_namespaced_collision_with_signature_id(
+        self, rsa_private_key, rsa_cert_key
+    ):
+        """A namespaced ID on a descendant colliding with an Id on <ds:Signature>
+        must be rejected as a duplicate ID by verify_document().
+        """
+        sign_ctx = self._sign_ctx(rsa_private_key)
+        verify_ctx = self._verify_ctx(rsa_cert_key)
+        clean_xml = '<Root xmlns:w="urn:w" ID="root-1"><Child>hi</Child></Root>'
+        signed = pybergshamra.sign_enveloped(sign_ctx, clean_xml, reference_id="root-1")
+        with_sig_dup = signed.replace(
+            "<ds:Signature ", '<ds:Signature Id="sig-1" ', 1
+        ).replace("<Child>", '<Child w:Id="sig-1">')
+
+        with pytest.raises(XmlError, match="duplicate ID: sig-1"):
+            pybergshamra.verify(verify_ctx, with_sig_dup)
+
+        with pytest.raises(XmlError, match="duplicate ID: sig-1"):
+            pybergshamra.verify_document(verify_ctx, pyuppsala.parse(with_sig_dup))
+
+    def test_custom_id_attr_namespaced_duplicate_rejected(
+        self, rsa_private_key, rsa_cert_key
+    ):
+        """Custom registered ID attributes are matched namespace-independently
+        in both streaming signing and streaming verification.
+        """
+        sign_ctx = self._sign_ctx(rsa_private_key, id_attrs=("CustomID",))
+        verify_ctx = self._verify_ctx(rsa_cert_key, id_attrs=("CustomID",))
+
+        dup_xml = '<Root xmlns:w="urn:w" CustomID="c1"><Child w:CustomID="c1">hi</Child></Root>'
+        with pytest.raises(XmlError, match="duplicate ID: c1"):
+            pybergshamra.sign_enveloped_document(
+                sign_ctx, pyuppsala.parse(dup_xml), reference_id="c1"
+            )
+
+        clean_xml = '<Root xmlns:w="urn:w" CustomID="c1"><Child>hi</Child></Root>'
+        signed = pybergshamra.sign_enveloped(sign_ctx, clean_xml, reference_id="c1")
+        tampered = signed.replace("<Child>", '<Child w:CustomID="c1">')
+        with pytest.raises(XmlError, match="duplicate ID: c1"):
+            pybergshamra.verify_document(verify_ctx, pyuppsala.parse(tampered))
+
+    @pytest.mark.parametrize(
+        "xml",
+        [
+            '<Root ID="x" Id="x"><Child>hi</Child></Root>',
+            '<Root xmlns:w="urn:w" ID="x" w:Id="x"><Child ID="y" Id="y">hi</Child></Root>',
+            '<Root xmlns:w="urn:w" w:Id="x"><Child>hi</Child></Root>',
+        ],
+    )
+    def test_same_element_id_aliases_and_namespaced_root_id_permitted(
+        self, rsa_private_key, rsa_cert_key, xml
+    ):
+        """Same-element ID aliases (e.g. ID='x' Id='x' or ID='x' w:Id='x') and
+        namespaced root IDs (w:Id='x') are accepted by both
+        sign_enveloped_document() and verify_document(), matching Bergshamra.
+        """
+        sign_ctx = self._sign_ctx(rsa_private_key)
+        verify_ctx = self._verify_ctx(rsa_cert_key)
+
+        doc = pyuppsala.parse(xml)
+        pybergshamra.sign_enveloped_document(sign_ctx, doc, reference_id="x")
+
+        signed_xml = doc.to_xml()
+        assert pybergshamra.verify(verify_ctx, signed_xml).is_valid
+        assert pybergshamra.verify_document(verify_ctx, doc).is_valid
+        assert pybergshamra.verify_document(verify_ctx, pyuppsala.parse(signed_xml)).is_valid
