@@ -117,11 +117,9 @@ pub fn canonicalize<'py>(
     inclusive_prefixes: Option<Vec<String>>,
 ) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
     let prefixes = inclusive_prefixes.unwrap_or_default();
-    // GIL released for the parse + canonicalize pass (PyO3 lesson: CPU-bound
-    // Rust work must not block other Python threads).
-    let xml = xml.to_owned();
+    // GIL released without copying the input string (`&str` is `Sync`).
     let result = py
-        .detach(move || rust_canonicalize(&xml, RustC14nMode::from(mode), None, &prefixes))
+        .detach(move || rust_canonicalize(xml, RustC14nMode::from(mode), None, &prefixes))
         .map_err(to_pyerr)?;
     Ok(pyo3::types::PyBytes::new(py, &result))
 }
@@ -154,15 +152,12 @@ pub fn canonicalize_subtree<'py>(
 ) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
     let prefixes = inclusive_prefixes.unwrap_or_default();
 
-    // GIL released for the parse + node-set + canonicalize pass (PyO3 lesson 13).
-    let xml = xml.to_owned();
-    let element_id = element_id.to_owned();
+    // GIL released without copying the input string (`&str` is `Sync`).
     let result = py.detach(move || -> Result<Vec<u8>, pyo3::PyErr> {
-        // Parse with bergshamra_xml to get ID map and inner roxmltree doc
-        let xml_doc = XmlDocument::parse(xml).map_err(to_pyerr)?;
-        let doc = xml_doc.parse_doc().map_err(to_pyerr)?;
-        let id_map = xml_doc.build_id_map(&doc).map_err(to_pyerr)?;
-        let node_id = XmlDocument::find_by_id(&doc, &id_map, &element_id).ok_or_else(|| {
+        let doc = uppsala::parse(xml)
+            .map_err(|e| to_pyerr(bergshamra_core::Error::XmlParse(e.to_string())))?;
+        let id_map = XmlDocument::build_default_id_map(&doc).map_err(to_pyerr)?;
+        let node_id = XmlDocument::find_by_id(&doc, &id_map, element_id).ok_or_else(|| {
             pyo3::exceptions::PyValueError::new_err(format!(
                 "Element with ID '{}' not found",
                 element_id

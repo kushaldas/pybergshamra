@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.12.1 [2026-12-15]
+
+### Performance
+
+- Wire `sign_enveloped` to `bergshamra_dsig::sign::sign_enveloped_xml`
+  (single-pass streaming C14N + pipelined SHA-NI + single-allocation splice,
+  ~11.5× faster on 94 MB eduGAIN aggregates).
+- Wire `sign_enveloped_document` and `verify_document` to stream C14N chunks
+  directly from `pyuppsala.Document._stream_c14n` into a background SHA-NI
+  thread via zero-copy `PyBackedBytes` with on-GIL handle recycling (~12×–14×
+  faster on 94 MB eduGAIN aggregates with zero whole-document XML serialization
+  or reparsing).
+- Avoid copying input XML strings in `canonicalize` and `canonicalize_subtree`,
+  and release the GIL in `digest`.
+
+### Changed
+
+- Update all Bergshamra crates to 0.12.3, Kryptering to 0.8.3 (raising MSRV to
+  Rust 1.89 and fixing RustCrypto ECDSA P-521 signing/verification), Uppsala to
+  0.12.3, and `documents` extra to `pyuppsala>=0.13.2`.
+
 ## 0.12.0 [2026-11-09]
 
 ### Changed

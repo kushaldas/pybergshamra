@@ -2,8 +2,13 @@
 
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::pybacked::PyBackedBytes;
+use pyo3::pybacked::{PyBackedBytes, PyBackedStr};
 use pyo3::types::{PyAny, PyDict};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::Mutex;
+use std::thread::JoinHandle;
 
 use crate::errors::to_pyerr;
 use crate::keys::KeysManager;
@@ -549,6 +554,7 @@ impl DsigContext {
 /// `str`. Both forms are `Send`, so they cross the detached-GIL boundary.
 enum DocumentXml {
     Bytes(PyBackedBytes),
+    Str(PyBackedStr),
     Text(String),
 }
 
@@ -558,9 +564,468 @@ impl DocumentXml {
             DocumentXml::Bytes(bytes) => std::str::from_utf8(bytes).map_err(|e| {
                 bergshamra_core::Error::XmlParse(format!("document bytes are not UTF-8: {e}"))
             }),
+            DocumentXml::Str(s) => Ok(s),
             DocumentXml::Text(text) => Ok(text),
         }
     }
+}
+
+/// Try to obtain the unmutated zero-copy raw source buffer from a `pyuppsala.Document`.
+fn try_raw_document_xml(document: &Bound<'_, PyAny>) -> PyResult<Option<DocumentXml>> {
+    let Ok(raw_fn) = document.getattr("_raw_source_bytes") else {
+        return Ok(None);
+    };
+    if !raw_fn.is_callable() {
+        return Ok(None);
+    }
+    let obj = raw_fn.call0()?;
+    if obj.is_none() {
+        return Ok(None);
+    }
+    if let Ok(bytes) = obj.extract::<PyBackedBytes>() {
+        return Ok(Some(DocumentXml::Bytes(bytes)));
+    }
+    if let Ok(text) = obj.extract::<PyBackedStr>() {
+        return Ok(Some(DocumentXml::Str(text)));
+    }
+    Ok(None)
+}
+
+const DIGEST_CHANNEL_SLOTS: usize = 8;
+
+struct DigestChannelState {
+    tx: Option<SyncSender<PyBackedBytes>>,
+    done_rx: Receiver<PyBackedBytes>,
+}
+
+/// Internal callable passed to `pyuppsala.Document._stream_c14n` that forwards
+/// zero-copy `PyBackedBytes` chunks to a background SHA-NI thread and recycles
+/// finished handles back to the Python thread so `Py_DECREF` always executes
+/// while the GIL is already held (zero extra memcpy, zero off-thread GIL
+/// contention).
+#[pyclass(name = "_DigestChannelSink")]
+struct DigestChannelSink {
+    state: Mutex<DigestChannelState>,
+}
+
+#[pymethods]
+impl DigestChannelSink {
+    fn __call__(&self, py: Python<'_>, chunk: PyBackedBytes) -> PyResult<()> {
+        let sender = {
+            let guard = self
+                .state
+                .lock()
+                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+            // Drain and drop already-hashed PyBackedBytes while we hold the GIL.
+            while guard.done_rx.try_recv().is_ok() {}
+            guard.tx.clone()
+        };
+        if let Some(tx) = sender {
+            match tx.try_send(chunk) {
+                Ok(()) => {}
+                Err(TrySendError::Full(chunk)) => {
+                    // Never block while holding the GIL.
+                    py.detach(move || {
+                        let _ = tx.send(chunk);
+                    });
+                }
+                Err(TrySendError::Disconnected(_)) => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+struct DigestScanOutput {
+    digest: Vec<u8>,
+    root_id_matched: bool,
+    duplicate_id: Option<String>,
+}
+
+type DigestWorkerHandle = JoinHandle<Result<DigestScanOutput, bergshamra_core::Error>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum C14nScanState {
+    Text,
+    TagOpen,
+    InEndTag,
+    InPi { prev_qmark: bool },
+    InBang { dashes: u8 },
+    InComment { dashes: u8 },
+    InStartTagName,
+    InTagWs,
+    InAttrName,
+    BeforeAttrEq,
+    BeforeAttrQuote { capture: bool },
+    InAttrValue { quote: u8, capture: bool },
+}
+
+/// Streaming C14N tag/attribute scanner that enforces Bergshamra's exact
+/// namespace-independent, per-element ID validation (ADR 0014) across arbitrary
+/// chunk boundaries while overlapping with digest hashing on the worker thread.
+///
+/// Unlike `uppsala::Document::stream_c14n`'s built-in ID tracker, this scanner:
+/// - Matches registered ID attribute local names regardless of namespace prefix
+///   (e.g., `wsu:Id="x"` or `w:Id="x"` collides with `ID="x"` on another element).
+/// - Permits same-element ID aliases (`<Root ID="x" Id="x">` or `ID="x" w:Id="x"`).
+/// - Detects collisions between any streamed element and `initial_ids` (IDs
+///   collected from the skipped `<ds:Signature>` subtree).
+struct C14nIdScanner {
+    state: C14nScanState,
+    elem_counter: u64,
+    attr_name: Vec<u8>,
+    attr_val: Vec<u8>,
+    seen_ids: HashMap<String, u64>,
+    expected_root_id: Option<String>,
+    root_id_matched: bool,
+    duplicate_id: Option<String>,
+}
+
+impl C14nIdScanner {
+    fn new(initial_ids: Vec<String>, expected_root_id: Option<String>) -> Self {
+        let mut seen_ids = HashMap::with_capacity(initial_ids.len());
+        // Element index 0 is reserved for IDs inside the skipped <ds:Signature>,
+        // so any collision with a streamed element (indices >= 1) is rejected.
+        for id in initial_ids {
+            seen_ids.insert(id, 0);
+        }
+        Self {
+            state: C14nScanState::Text,
+            elem_counter: 0,
+            attr_name: Vec::with_capacity(32),
+            attr_val: Vec::with_capacity(64),
+            seen_ids,
+            expected_root_id,
+            root_id_matched: false,
+            duplicate_id: None,
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8], matcher: &bergshamra_xml::document::IdAttrMatcher<'_>) {
+        // Once a duplicate ID is found and we are past the root element, we no
+        // longer need to scan remaining chunks (the caller will report the error).
+        if self.duplicate_id.is_some() && self.elem_counter > 1 {
+            return;
+        }
+        let mut i = 0;
+        while i < bytes.len() {
+            match self.state {
+                C14nScanState::Text => {
+                    if let Some(rel) = bytes[i..].iter().position(|&b| b == b'<') {
+                        i += rel + 1;
+                        self.state = C14nScanState::TagOpen;
+                    } else {
+                        break;
+                    }
+                }
+                C14nScanState::TagOpen => {
+                    let b = bytes[i];
+                    i += 1;
+                    match b {
+                        b'/' => self.state = C14nScanState::InEndTag,
+                        b'?' => self.state = C14nScanState::InPi { prev_qmark: false },
+                        b'!' => self.state = C14nScanState::InBang { dashes: 0 },
+                        _ => {
+                            self.elem_counter += 1;
+                            self.state = C14nScanState::InStartTagName;
+                        }
+                    }
+                }
+                C14nScanState::InEndTag => {
+                    if let Some(rel) = bytes[i..].iter().position(|&b| b == b'>') {
+                        i += rel + 1;
+                        self.state = C14nScanState::Text;
+                    } else {
+                        break;
+                    }
+                }
+                C14nScanState::InPi { prev_qmark } => {
+                    let b = bytes[i];
+                    i += 1;
+                    if prev_qmark && b == b'>' {
+                        self.state = C14nScanState::Text;
+                    } else {
+                        self.state = C14nScanState::InPi {
+                            prev_qmark: b == b'?',
+                        };
+                    }
+                }
+                C14nScanState::InBang { dashes } => {
+                    let b = bytes[i];
+                    i += 1;
+                    if b == b'-' {
+                        if dashes == 1 {
+                            self.state = C14nScanState::InComment { dashes: 0 };
+                        } else {
+                            self.state = C14nScanState::InBang { dashes: 1 };
+                        }
+                    } else if b == b'>' {
+                        self.state = C14nScanState::Text;
+                    } else {
+                        self.state = C14nScanState::InEndTag;
+                    }
+                }
+                C14nScanState::InComment { dashes } => {
+                    let b = bytes[i];
+                    i += 1;
+                    if b == b'-' {
+                        self.state = C14nScanState::InComment {
+                            dashes: dashes.saturating_add(1),
+                        };
+                    } else if b == b'>' && dashes >= 2 {
+                        self.state = C14nScanState::Text;
+                    } else {
+                        self.state = C14nScanState::InComment { dashes: 0 };
+                    }
+                }
+                C14nScanState::InStartTagName => {
+                    if let Some(rel) = bytes[i..]
+                        .iter()
+                        .position(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/'))
+                    {
+                        let delim = bytes[i + rel];
+                        i += rel + 1;
+                        self.state = if delim == b'>' {
+                            C14nScanState::Text
+                        } else {
+                            C14nScanState::InTagWs
+                        };
+                    } else {
+                        break;
+                    }
+                }
+                C14nScanState::InTagWs => {
+                    let b = bytes[i];
+                    i += 1;
+                    match b {
+                        b' ' | b'\t' | b'\r' | b'\n' | b'/' => {}
+                        b'>' => self.state = C14nScanState::Text,
+                        _ => {
+                            self.attr_name.clear();
+                            self.attr_name.push(b);
+                            self.state = C14nScanState::InAttrName;
+                        }
+                    }
+                }
+                C14nScanState::InAttrName => {
+                    if let Some(rel) = bytes[i..]
+                        .iter()
+                        .position(|&b| matches!(b, b'=' | b' ' | b'\t' | b'\r' | b'\n' | b'>'))
+                    {
+                        self.attr_name.extend_from_slice(&bytes[i..i + rel]);
+                        let delim = bytes[i + rel];
+                        i += rel + 1;
+                        match delim {
+                            b'=' => {
+                                let capture = is_matching_id_attr(matcher, &self.attr_name);
+                                self.state = C14nScanState::BeforeAttrQuote { capture };
+                            }
+                            b'>' => self.state = C14nScanState::Text,
+                            _ => self.state = C14nScanState::BeforeAttrEq,
+                        }
+                    } else {
+                        self.attr_name.extend_from_slice(&bytes[i..]);
+                        break;
+                    }
+                }
+                C14nScanState::BeforeAttrEq => {
+                    let b = bytes[i];
+                    i += 1;
+                    if b == b'=' {
+                        let capture = is_matching_id_attr(matcher, &self.attr_name);
+                        self.state = C14nScanState::BeforeAttrQuote { capture };
+                    } else if b == b'>' {
+                        self.state = C14nScanState::Text;
+                    }
+                }
+                C14nScanState::BeforeAttrQuote { capture } => {
+                    let b = bytes[i];
+                    i += 1;
+                    if b == b'"' || b == b'\'' {
+                        if capture {
+                            self.attr_val.clear();
+                        }
+                        self.state = C14nScanState::InAttrValue { quote: b, capture };
+                    } else if b == b'>' {
+                        self.state = C14nScanState::Text;
+                    }
+                }
+                C14nScanState::InAttrValue { quote, capture } => {
+                    if let Some(rel) = bytes[i..].iter().position(|&b| b == quote) {
+                        if capture {
+                            self.attr_val.extend_from_slice(&bytes[i..i + rel]);
+                            self.record_captured_id();
+                        }
+                        i += rel + 1;
+                        self.state = C14nScanState::InTagWs;
+                    } else {
+                        if capture {
+                            self.attr_val.extend_from_slice(&bytes[i..]);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_captured_id(&mut self) {
+        let Ok(raw) = std::str::from_utf8(&self.attr_val) else {
+            return;
+        };
+        let val = unescape_xml_attr(raw);
+        if self.elem_counter == 1 && self.expected_root_id.as_deref() == Some(val.as_ref()) {
+            self.root_id_matched = true;
+        }
+        if self.duplicate_id.is_none() {
+            match self.seen_ids.get(val.as_ref()) {
+                Some(&existing) if existing == self.elem_counter => {}
+                Some(_) => {
+                    self.duplicate_id = Some(val.into_owned());
+                }
+                None => {
+                    self.seen_ids.insert(val.into_owned(), self.elem_counter);
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> (bool, Option<String>) {
+        (self.root_id_matched, self.duplicate_id)
+    }
+}
+
+fn is_matching_id_attr(
+    matcher: &bergshamra_xml::document::IdAttrMatcher<'_>,
+    raw_qname: &[u8],
+) -> bool {
+    let Ok(qname) = std::str::from_utf8(raw_qname) else {
+        return false;
+    };
+    if qname == "xmlns" || qname.starts_with("xmlns:") {
+        return false;
+    }
+    match qname.rsplit_once(':') {
+        Some(("xml", "id")) => true,
+        Some((_, local)) => matcher.matches_local(local),
+        None => matcher.matches_local(qname),
+    }
+}
+
+fn unescape_xml_attr(raw: &str) -> Cow<'_, str> {
+    if !raw.contains('&') {
+        return Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after_amp = &rest[amp + 1..];
+        if let Some(semi) = after_amp.find(';') {
+            let entity = &after_amp[..semi];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+            } else {
+                out.push('&');
+                out.push_str(entity);
+                out.push(';');
+            }
+            rest = &after_amp[semi + 1..];
+        } else {
+            out.push_str(&rest[amp..]);
+            return Cow::Owned(out);
+        }
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
+/// Spawn a background digest worker consuming zero-copy `PyBackedBytes` chunks
+/// from [`DigestChannelSink`], validating IDs with Bergshamra's exact matcher,
+/// and returning finished handles for on-GIL drop.
+fn spawn_digest_channel(
+    py: Python<'_>,
+    digest_uri: &str,
+    id_attrs: Vec<String>,
+    initial_ids: Vec<String>,
+    expected_root_id: Option<String>,
+) -> PyResult<(Py<DigestChannelSink>, DigestWorkerHandle)> {
+    let mut digest_ctx =
+        bergshamra_crypto::digest::DigestContext::from_uri(digest_uri).map_err(to_pyerr)?;
+    let (tx, rx) = mpsc::sync_channel::<PyBackedBytes>(DIGEST_CHANNEL_SLOTS);
+    let (done_tx, done_rx) = mpsc::sync_channel::<PyBackedBytes>(DIGEST_CHANNEL_SLOTS + 4);
+    let handle = std::thread::spawn(move || {
+        let matcher =
+            bergshamra_xml::document::IdAttrMatcher::new(id_attrs.iter().map(String::as_str));
+        let mut scanner = C14nIdScanner::new(initial_ids, expected_root_id);
+        while let Ok(chunk) = rx.recv() {
+            digest_ctx.update(&chunk);
+            scanner.feed(&chunk, &matcher);
+            // Send back to the Python thread for on-GIL drop; if full, drop here.
+            let _ = done_tx.try_send(chunk);
+        }
+        let digest = digest_ctx.finalize()?;
+        let (root_id_matched, duplicate_id) = scanner.finish();
+        Ok(DigestScanOutput {
+            digest,
+            root_id_matched,
+            duplicate_id,
+        })
+    });
+    let sink = Py::new(
+        py,
+        DigestChannelSink {
+            state: Mutex::new(DigestChannelState {
+                tx: Some(tx),
+                done_rx,
+            }),
+        },
+    )?;
+    Ok((sink, handle))
+}
+
+fn finish_digest_channel(
+    py: Python<'_>,
+    sink: Py<DigestChannelSink>,
+    handle: DigestWorkerHandle,
+) -> PyResult<DigestScanOutput> {
+    // Drop the sender so the worker exits its recv loop and finalizes.
+    {
+        let sink_ref = sink.borrow(py);
+        let mut guard = sink_ref
+            .state
+            .lock()
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        guard.tx = None;
+    }
+    let res = py
+        .detach(move || {
+            handle.join().map_err(|_| {
+                bergshamra_core::Error::Crypto("digest worker thread panicked".into())
+            })?
+        })
+        .map_err(to_pyerr);
+    // Drain any remaining PyBackedBytes on-GIL before returning.
+    if let Ok(guard) = sink.borrow(py).state.lock() {
+        while guard.done_rx.try_recv().is_ok() {}
+    }
+    res
 }
 
 /// Serialize a pyuppsala document without accessing its Rust-owned internals.
@@ -622,6 +1087,60 @@ pub fn verify(py: Python<'_>, ctx: &DsigContext, xml: &str) -> PyResult<VerifyRe
     Ok(VerifyResult::from(result))
 }
 
+/// Return `true` when `document` exposes a non-`None` `doctype` attribute.
+///
+/// `pyuppsala.Document._stream_c14n` rejects documents carrying a DOCTYPE/DTD,
+/// so callers skip the streaming fast path and fall back to Bergshamra's DOM
+/// pipeline (preserving `document.doctype` across signing and verification).
+fn document_has_doctype(document: &Bound<'_, PyAny>) -> bool {
+    document
+        .getattr("doctype")
+        .ok()
+        .is_some_and(|val| !val.is_none())
+}
+
+/// Return `true` when `document`'s root element is `<ds:Signature>` (in the
+/// XML-DSig namespace), or when the root element cannot be inspected safely.
+///
+/// Mirrors `bergshamra_c14n::stream::inspect_enveloped_signature`: a root
+/// `<ds:Signature>` is already the first signature in document order, so the
+/// enveloped streaming fast path must not descend into it and select a nested
+/// `<ds:Signature>`.
+fn document_root_is_signature(document: &Bound<'_, PyAny>) -> bool {
+    let Ok(root) = document.getattr("document_element") else {
+        return true;
+    };
+    if root.is_none() {
+        return true;
+    }
+    root.call_method1(
+        "matches_name_ns",
+        (
+            bergshamra_core::ns::DSIG,
+            bergshamra_core::ns::node::SIGNATURE,
+        ),
+    )
+    .and_then(|val| val.extract::<bool>())
+    .unwrap_or(true)
+}
+
+/// Translate canonicalization exceptions raised by `pyuppsala.Document._stream_c14n`
+/// (such as `pyuppsala.XmlNamespaceError` for relative namespace URIs or
+/// `ValueError` for unsupported DTD/C14N inputs) into `pybergshamra`'s
+/// exception hierarchy (`BergshamraError`), while preserving existing
+/// `BergshamraError` subclasses, `TypeError`, and non-`Exception`
+/// `BaseException`s (e.g. `KeyboardInterrupt`).
+fn translate_stream_c14n_err(py: Python<'_>, err: PyErr) -> PyErr {
+    if err.is_instance_of::<crate::errors::BergshamraError>(py)
+        || err.is_instance_of::<PyTypeError>(py)
+        || !err.is_instance_of::<pyo3::exceptions::PyException>(py)
+    {
+        return err;
+    }
+    let detail = err.value(py).to_string();
+    to_pyerr(bergshamra_core::Error::Canonicalization(detail))
+}
+
 /// Verify the first `<Signature>` in a pyuppsala Document through owned XML.
 #[pyfunction]
 pub fn verify_document(
@@ -629,8 +1148,115 @@ pub fn verify_document(
     ctx: &DsigContext,
     document: &Bound<'_, PyAny>,
 ) -> PyResult<VerifyResult> {
-    let xml = document_xml(document)?;
     let rust_ctx = ctx.to_rust()?;
+    // Hold a shared per-document read guard across inspection and streaming
+    // (or snapshot capture) so a concurrent document signer cannot splice a
+    // new signature into the tree between inspection and C14N streaming.
+    let read_guard = crate::doclock::acquire_read(py, document);
+
+    // Fast path A: native streaming C14N directly from pyuppsala's live
+    // CompactTree/Mutable arena (parallelized across cores for large docs,
+    // overlapped with background SHA-NI thread — zero XML re-parse/serialize!).
+    if !document_has_doctype(document) && !document_root_is_signature(document) {
+        if let (Ok(inspect_fn), Ok(stream_fn)) = (
+            document.getattr("_inspect_enveloped_signature"),
+            document.getattr("_stream_c14n"),
+        ) {
+            if inspect_fn.is_callable() && stream_fn.is_callable() {
+                let mut id_attrs: Vec<String> = vec![
+                    "Id".to_owned(),
+                    "ID".to_owned(),
+                    "id".to_owned(),
+                    "AssertionID".to_owned(),
+                ];
+                id_attrs.extend(ctx.id_attrs.iter().cloned());
+                let inspected = inspect_fn.call1((id_attrs.clone(),))?;
+                if !inspected.is_none() {
+                    type InspectedSignature = (
+                        usize,
+                        usize,
+                        Vec<String>,
+                        Vec<(String, String)>,
+                        bool,
+                        String,
+                    );
+                    let (
+                        root_node_idx,
+                        sig_node_idx,
+                        root_ids,
+                        root_ns_decls,
+                        root_has_xml_attrs,
+                        sig_xml,
+                    ): InspectedSignature = inspected.extract()?;
+                    if let Some(plan) = bergshamra_dsig::verify::plan_enveloped_signature_fragment(
+                        &rust_ctx,
+                        &sig_xml,
+                        root_node_idx,
+                        sig_node_idx,
+                        &root_ids,
+                        &root_ns_decls,
+                        root_has_xml_attrs,
+                    ) {
+                        let (sink, handle) = spawn_digest_channel(
+                            py,
+                            &plan.digest_uri,
+                            id_attrs,
+                            plan.sig_ids.clone(),
+                            None,
+                        )?;
+                        let kwargs = PyDict::new(py);
+                        kwargs.set_item("exclusive", plan.exclusive)?;
+                        kwargs.set_item("with_comments", plan.emit_comments)?;
+                        kwargs.set_item("include_top_level_misc", plan.include_top_level_misc)?;
+                        kwargs.set_item("inclusive_prefixes", plan.inclusive_prefixes.clone())?;
+                        kwargs.set_item("skip_node_index", sig_node_idx)?;
+                        let stream_call = stream_fn.call((sink.clone_ref(py),), Some(&kwargs));
+                        let digest_res = finish_digest_channel(py, sink, handle);
+                        drop(read_guard);
+                        let (_rns, _rmatch, _rxml, _stream_dup): (
+                            Vec<(String, String)>,
+                            bool,
+                            bool,
+                            Option<String>,
+                        ) = stream_call
+                            .map_err(|err| translate_stream_c14n_err(py, err))?
+                            .extract()?;
+                        let scan = digest_res?;
+                        if let Some(dup) = scan.duplicate_id {
+                            return Err(to_pyerr(bergshamra_core::Error::XmlStructure(format!(
+                                "duplicate ID: {dup}"
+                            ))));
+                        }
+                        let computed_digest = scan.digest;
+                        let result = py
+                            .detach(move || {
+                                bergshamra_dsig::verify::verify_enveloped_signature_with_digest(
+                                    &rust_ctx,
+                                    &plan,
+                                    &computed_digest,
+                                )
+                            })
+                            .map_err(to_pyerr)?;
+                        return Ok(VerifyResult::from(result));
+                    }
+                }
+            }
+        }
+    }
+
+    // Fast path B: unmutated parsed pyuppsala.Document already retains its
+    // exact UTF-8 source buffer -> zero serialization, single-pass streaming verify!
+    if let Some(raw_xml) = try_raw_document_xml(document)? {
+        drop(read_guard);
+        let result = py
+            .detach(move || bergshamra_dsig::verify::verify(&rust_ctx, raw_xml.as_str()?))
+            .map_err(to_pyerr)?;
+        return Ok(VerifyResult::from(result));
+    }
+
+    // Fallback: owned XML handoff (still uses single-pass streaming verify).
+    let xml = document_xml(document)?;
+    drop(read_guard);
     let result = py
         .detach(move || bergshamra_dsig::verify::verify(&rust_ctx, xml.as_str()?))
         .map_err(to_pyerr)?;
@@ -667,8 +1293,10 @@ pub fn verify_all_document(
     ctx: &DsigContext,
     document: &Bound<'_, PyAny>,
 ) -> PyResult<Vec<VerifyResult>> {
-    let xml = document_xml(document)?;
     let rust_ctx = ctx.to_rust()?;
+    let read_guard = crate::doclock::acquire_read(py, document);
+    let xml = document_xml(document)?;
+    drop(read_guard);
     let results = py
         .detach(move || bergshamra_dsig::verify::verify_all(&rust_ctx, xml.as_str()?))
         .map_err(to_pyerr)?;
@@ -794,7 +1422,7 @@ fn sign_enveloped_with_context(
     let sig_method = validate_signature_method(signature_method.unwrap_or(algorithm::RSA_SHA256))?;
     let dig_method = validate_digest_method(digest_method.unwrap_or(algorithm::SHA256))?;
     let c14n = validate_c14n_method(c14n_method.unwrap_or(algorithm::EXC_C14N))?;
-    let ref_uri = match reference_id {
+    match reference_id {
         Some("") => {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "reference_id must be a non-empty ID value; pass reference_id=None \
@@ -806,33 +1434,18 @@ fn sign_enveloped_with_context(
                 "reference_id must be a raw ID value without a leading '#'",
             ));
         }
-        Some(id) => format!("#{}", escape_xml_attr(id)),
-        None => String::new(),
-    };
+        _ => {}
+    }
 
     let key_info = build_key_info(cert_pem)?;
-    let signature = format!(
-        "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">\
-<ds:SignedInfo>\
-<ds:CanonicalizationMethod Algorithm=\"{c14n}\"/>\
-<ds:SignatureMethod Algorithm=\"{sig_method}\"/>\
-<ds:Reference URI=\"{ref_uri}\">\
-<ds:Transforms>\
-<ds:Transform Algorithm=\"{enveloped}\"/>\
-<ds:Transform Algorithm=\"{c14n}\"/>\
-</ds:Transforms>\
-<ds:DigestMethod Algorithm=\"{dig_method}\"/>\
-<ds:DigestValue></ds:DigestValue>\
-</ds:Reference>\
-</ds:SignedInfo>\
-<ds:SignatureValue></ds:SignatureValue>\
-{key_info}\
-</ds:Signature>",
-        enveloped = algorithm::ENVELOPED_SIGNATURE,
+    let options = bergshamra_dsig::sign::EnvelopedSignatureOptions::new(
+        reference_id,
+        sig_method,
+        dig_method,
+        c14n,
+        Some(&key_info),
     );
-
-    let template = insert_first_child_of_root(xml, &signature)?;
-    bergshamra_dsig::sign::sign_owned(ctx, template).map_err(to_pyerr)
+    bergshamra_dsig::sign::sign_enveloped_xml(ctx, xml, options).map_err(to_pyerr)
 }
 
 /// Build and sign an enveloped signature in a pyuppsala Document via owned XML.
@@ -858,14 +1471,10 @@ pub fn sign_enveloped_document(
     // Hold the document for the whole snapshot/sign/update sequence; see
     // `doclock` for why two concurrent signers must not interleave.
     let _busy = crate::doclock::acquire(py, document);
-    let xml = document_xml(document)?;
     // Preferred hook: splice only the computed <ds:Signature> fragment into the
     // live document (pyuppsala >= 0.13). Fallback: replace the whole document
     // through owned XML. Both are resolved before signing so a missing hook
     // is reported before any (possibly HSM-backed) signature is produced.
-    // The fragment hook is optional, so only a callable attribute selects it;
-    // an adapter that sets it to None (or any non-callable) takes the
-    // replacement path instead of failing after the signature is computed.
     let prepend_fragment = document
         .getattr("_prepend_fragment_xml")
         .ok()
@@ -875,36 +1484,150 @@ pub fn sign_enveloped_document(
         None => Some(document_replace_hook(document)?),
     };
     let use_fragment = prepend_fragment.is_some();
-    let rust_ctx = ctx.to_rust()?;
+    let mut rust_ctx = Some(ctx.to_rust()?);
 
-    // Python strings may be borrowed by the `&str` arguments, so own every
-    // value that crosses the detached boundary.
+    // Validate options eagerly before streaming/serializing.
+    let sig_method_str = validate_signature_method(
+        signature_method.unwrap_or(bergshamra_core::algorithm::RSA_SHA256),
+    )?
+    .to_owned();
+    let dig_method_str =
+        validate_digest_method(digest_method.unwrap_or(bergshamra_core::algorithm::SHA256))?
+            .to_owned();
+    let c14n_str =
+        validate_c14n_method(c14n_method.unwrap_or(bergshamra_core::algorithm::EXC_C14N))?
+            .to_owned();
+    let c14n_mode = bergshamra_c14n::C14nMode::from_uri(&c14n_str).ok_or_else(|| {
+        to_pyerr(bergshamra_core::Error::UnsupportedAlgorithm(format!(
+            "canonicalization algorithm: {c14n_str}"
+        )))
+    })?;
+    match reference_id {
+        Some("") => {
+            return Err(to_pyerr(bergshamra_core::Error::InvalidUri(
+                "reference_id must be a non-empty ID value; pass None to sign the whole document"
+                    .into(),
+            )));
+        }
+        Some(id) if id.starts_with('#') => {
+            return Err(to_pyerr(bergshamra_core::Error::InvalidUri(
+                "reference_id must be a raw ID value without a leading '#'".into(),
+            )));
+        }
+        _ => {}
+    }
+
+    let key_info = build_key_info(cert_pem)?;
+
+    // Fast path: stream C14N directly from pyuppsala's live DOM arena into a
+    // background SHA-NI thread, build & sign only the ~2 KiB <ds:Signature>,
+    // and splice it with `_prepend_fragment_xml` (zero whole-doc serialize/parse!).
+    if use_fragment
+        && !document_has_doctype(document)
+        && matches!(
+            c14n_mode,
+            bergshamra_c14n::C14nMode::Exclusive
+                | bergshamra_c14n::C14nMode::ExclusiveWithComments
+                | bergshamra_c14n::C14nMode::Inclusive
+                | bergshamra_c14n::C14nMode::InclusiveWithComments
+        )
+    {
+        if let Ok(stream_fn) = document.getattr("_stream_c14n") {
+            if stream_fn.is_callable() {
+                let mut id_attrs: Vec<String> = vec![
+                    "Id".to_owned(),
+                    "ID".to_owned(),
+                    "id".to_owned(),
+                    "AssertionID".to_owned(),
+                ];
+                id_attrs.extend(ctx.id_attrs.iter().cloned());
+
+                let (sink, handle) = spawn_digest_channel(
+                    py,
+                    &dig_method_str,
+                    id_attrs,
+                    Vec::new(),
+                    reference_id.map(str::to_owned),
+                )?;
+                let kwargs = PyDict::new(py);
+                kwargs.set_item("exclusive", c14n_mode.is_exclusive())?;
+                // Both URI="" and bare URI="#id" strip comments before C14N.
+                kwargs.set_item("with_comments", false)?;
+                kwargs.set_item("include_top_level_misc", reference_id.is_none())?;
+                let stream_call = stream_fn.call((sink.clone_ref(py),), Some(&kwargs));
+                let digest_res = finish_digest_channel(py, sink, handle);
+                let (root_ns_decls, _stream_match, root_has_xml_attrs, _stream_dup): (
+                    Vec<(String, String)>,
+                    bool,
+                    bool,
+                    Option<String>,
+                ) = stream_call
+                    .map_err(|err| translate_stream_c14n_err(py, err))?
+                    .extract()?;
+                let scan = digest_res?;
+
+                if let Some(dup) = scan.duplicate_id {
+                    return Err(to_pyerr(bergshamra_core::Error::XmlStructure(format!(
+                        "duplicate ID: {dup}"
+                    ))));
+                }
+
+                let digest_bytes = scan.digest;
+                let root_id_ok = reference_id.is_none() || scan.root_id_matched;
+                let signed_info_safe = c14n_mode.is_exclusive() || !root_has_xml_attrs;
+                if root_id_ok && signed_info_safe {
+                    let ref_id_owned = reference_id.map(str::to_owned);
+                    let sig_method_owned = sig_method_str.clone();
+                    let dig_method_owned = dig_method_str.clone();
+                    let c14n_owned = c14n_str.clone();
+                    let key_info_owned = key_info.clone();
+                    let rust_ctx = rust_ctx.take().expect("sign context available");
+                    let sig_xml = py
+                        .detach(move || {
+                            let options = bergshamra_dsig::sign::EnvelopedSignatureOptions::new(
+                                ref_id_owned.as_deref(),
+                                &sig_method_owned,
+                                &dig_method_owned,
+                                &c14n_owned,
+                                Some(&key_info_owned),
+                            );
+                            bergshamra_dsig::sign::build_enveloped_signature_from_digest(
+                                &rust_ctx,
+                                &digest_bytes,
+                                &root_ns_decls,
+                                &[],
+                                options,
+                            )
+                        })
+                        .map_err(to_pyerr)?;
+                    if let Some(hook) = prepend_fragment {
+                        hook.call1((sig_xml,))?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback path: serialize document to owned XML and sign via DOM.
+    let xml = document_xml(document)?;
     let reference_id = reference_id.map(str::to_owned);
-    let signature_method = signature_method.map(str::to_owned);
-    let digest_method = digest_method.map(str::to_owned);
-    let c14n_method = c14n_method.map(str::to_owned);
-    let cert_pem = cert_pem.map(str::to_owned);
-    let key_info = build_key_info(cert_pem.as_deref())?;
+    let rust_ctx = rust_ctx.take().expect("sign context available");
     let out = py
         .detach(move || {
-            use bergshamra_core::algorithm;
-
             let mut doc = uppsala::parse(xml.as_str()?)
                 .map_err(|e| bergshamra_core::Error::XmlParse(e.to_string()))?;
             let options = bergshamra_dsig::sign::EnvelopedSignatureOptions::new(
                 reference_id.as_deref(),
-                signature_method.as_deref().unwrap_or(algorithm::RSA_SHA256),
-                digest_method.as_deref().unwrap_or(algorithm::SHA256),
-                c14n_method.as_deref().unwrap_or(algorithm::EXC_C14N),
+                &sig_method_str,
+                &dig_method_str,
+                &c14n_str,
                 Some(&key_info),
             );
             let signature = bergshamra_dsig::sign::sign_enveloped_document_with_node(
                 &rust_ctx, &mut doc, options,
             )?;
             if use_fragment {
-                // The signature is the document element's first child and
-                // declares its own xmlns:ds, so the fragment re-parses on its
-                // own; the caller's tree is otherwise untouched.
                 let compact = uppsala::XmlWriteOptions::compact();
                 Ok::<String, bergshamra_core::Error>(
                     doc.node_to_xml_with_options(signature, &compact),
@@ -943,21 +1666,6 @@ fn validate_c14n_method(uri: &str) -> PyResult<&str> {
             format!("canonicalization algorithm: {uri}"),
         )))
     }
-}
-
-fn escape_xml_attr(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(ch),
-        }
-    }
-    out
 }
 
 /// Build the `<ds:KeyInfo>` fragment, embedding any PEM certificates found in
@@ -1047,53 +1755,86 @@ fn pem_certificate_bodies(pem: &str) -> PyResult<Vec<String>> {
     Ok(out)
 }
 
-/// Splice ``fragment`` in as the first child of the document's root element by
-/// inserting it immediately after the root element's opening tag. Uses uppsala
-/// (via bergshamra-xml) to find the document element and its start-tag offset
-/// in one parser pass.
-fn insert_first_child_of_root(xml: &str, fragment: &str) -> PyResult<String> {
-    let offset = root_start_tag_end(xml)?;
-    let mut out = String::with_capacity(xml.len() + fragment.len());
-    out.push_str(&xml[..offset]);
-    out.push_str(fragment);
-    out.push_str(&xml[offset..]);
-    Ok(out)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Return the byte offset immediately after the document element's start tag.
-/// Rejects self-closing document elements because they cannot host children.
-fn root_start_tag_end(xml: &str) -> PyResult<usize> {
-    let mut parser = bergshamra_xml::uppsala::PullParser::new(xml);
+    fn scan(
+        xml: &str,
+        id_attrs: &[&str],
+        initial_ids: &[&str],
+        expected_root_id: Option<&str>,
+        chunk_size: usize,
+    ) -> (bool, Option<String>) {
+        let matcher = bergshamra_xml::document::IdAttrMatcher::new(id_attrs.iter().copied());
+        let mut scanner = C14nIdScanner::new(
+            initial_ids.iter().map(|s| (*s).to_owned()).collect(),
+            expected_root_id.map(str::to_owned),
+        );
+        for chunk in xml.as_bytes().chunks(chunk_size) {
+            scanner.feed(chunk, &matcher);
+        }
+        scanner.finish()
+    }
 
-    while let Some(event) = parser
-        .next_event()
-        .map_err(|e| to_pyerr(bergshamra_core::Error::XmlParse(e.to_string())))?
-    {
-        if let bergshamra_xml::uppsala::PullEvent::StartElement {
-            byte_start,
-            byte_end,
-            ..
-        } = event
-        {
-            let next = parser
-                .next_event()
-                .map_err(|e| to_pyerr(bergshamra_core::Error::XmlParse(e.to_string())))?;
-            if matches!(
-                next,
-                Some(bergshamra_xml::uppsala::PullEvent::EndElement {
-                    byte_start: end_start,
-                    ..
-                }) if end_start == byte_start
-            ) {
-                return Err(to_pyerr(bergshamra_core::Error::XmlStructure(
-                    "cannot envelope-sign a self-closing root element".to_string(),
-                )));
-            }
-            return Ok(byte_end);
+    const DEFAULTS: &[&str] = &["Id", "ID", "id", "AssertionID"];
+
+    #[test]
+    fn rejects_namespaced_duplicate_id_across_elements() {
+        let xml = r#"<Root ID="x"><Child xmlns:w="urn:w" w:Id="x"></Child></Root>"#;
+        for chunk_size in [1, 3, 7, xml.len()] {
+            let (matched, dup) = scan(xml, DEFAULTS, &[], Some("x"), chunk_size);
+            assert!(matched, "chunk_size={chunk_size}");
+            assert_eq!(dup.as_deref(), Some("x"), "chunk_size={chunk_size}");
         }
     }
 
-    Err(to_pyerr(bergshamra_core::Error::XmlStructure(
-        "document has no root element to sign".to_string(),
-    )))
+    #[test]
+    fn allows_same_element_id_aliases() {
+        let xml = r#"<Root ID="x" Id="x" xmlns:w="urn:w" w:Id="x"><Child Id="y" xml:id="y"></Child></Root>"#;
+        for chunk_size in [1, 2, 5, xml.len()] {
+            let (matched, dup) = scan(xml, DEFAULTS, &[], Some("x"), chunk_size);
+            assert!(matched, "chunk_size={chunk_size}");
+            assert_eq!(dup, None, "chunk_size={chunk_size}");
+        }
+    }
+
+    #[test]
+    fn matches_namespaced_root_id_for_signing() {
+        let xml = r#"<Root xmlns:w="urn:w" w:Id="root-1"><Child></Child></Root>"#;
+        for chunk_size in [1, 4, xml.len()] {
+            let (matched, dup) = scan(xml, DEFAULTS, &[], Some("root-1"), chunk_size);
+            assert!(matched, "chunk_size={chunk_size}");
+            assert_eq!(dup, None, "chunk_size={chunk_size}");
+        }
+    }
+
+    #[test]
+    fn rejects_collision_with_initial_signature_ids() {
+        let xml = r#"<Root ID="r1"><Child xmlns:w="urn:w" w:Id="sig-1"></Child></Root>"#;
+        for chunk_size in [1, 5, xml.len()] {
+            let (_, dup) = scan(xml, DEFAULTS, &["sig-1"], None, chunk_size);
+            assert_eq!(dup.as_deref(), Some("sig-1"), "chunk_size={chunk_size}");
+        }
+    }
+
+    #[test]
+    fn ignores_xmlns_declarations_comments_and_pis() {
+        let xml = r#"<?target ID="x" ?><!-- <Fake ID="x"/> --><Root xmlns:Id="x" ID="x"><Child>text</Child></Root>"#;
+        for chunk_size in [1, 3, xml.len()] {
+            let (matched, dup) = scan(xml, DEFAULTS, &[], Some("x"), chunk_size);
+            assert!(matched, "chunk_size={chunk_size}");
+            assert_eq!(dup, None, "chunk_size={chunk_size}");
+        }
+    }
+
+    #[test]
+    fn unescapes_c14n_attribute_entities() {
+        let xml = r#"<Root ID="a&amp;b"><Child xmlns:w="urn:w" w:Id="a&amp;b"></Child></Root>"#;
+        for chunk_size in [1, 4, xml.len()] {
+            let (matched, dup) = scan(xml, DEFAULTS, &[], Some("a&b"), chunk_size);
+            assert!(matched, "chunk_size={chunk_size}");
+            assert_eq!(dup.as_deref(), Some("a&b"), "chunk_size={chunk_size}");
+        }
+    }
 }
