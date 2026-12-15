@@ -14,7 +14,9 @@ pub fn digest<'py>(
     algorithm_uri: &str,
     data: &[u8],
 ) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
-    let result = bergshamra_crypto::digest::digest(algorithm_uri, data).map_err(to_pyerr)?;
+    let result = py
+        .detach(move || bergshamra_crypto::digest::digest(algorithm_uri, data))
+        .map_err(to_pyerr)?;
     Ok(pyo3::types::PyBytes::new(py, &result))
 }
 

@@ -7,8 +7,8 @@ Python bindings for the Bergshamra XML Security library
 pybergshamra gives you a fast, correct, and memory-safe XML security toolkit from
 Python with no C dependencies to compile and no transitive native libraries to audit.
 
-Version 0.12.0 (2026-11-09) uses Bergshamra 0.12.0 and Kryptering 0.7.1
-from crates.io, with tsp-ltv 0.6.1 for certificate validation and PyO3 0.30.1
+Version 0.12.1 (2026-12-15) uses Bergshamra 0.12.3 and Kryptering 0.8.3
+from crates.io, with tsp-ltv 0.7.2 for certificate validation and PyO3 0.30.1
 for the Python bindings.
 
 ## Features

@@ -30,12 +30,12 @@ jobs:
         curl -LsSf https://astral.sh/uv/install.sh | sh
         uv venv
         source .venv/bin/activate
-        uv pip install pytest "pyuppsala>=0.13.0"
+        uv pip install pytest "pyuppsala>=0.13.2"
         uv pip install ./dist/pybergshamra-*.whl
         pytest tests/ -vvv
 
     - name: Store wheels
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: pybergshamra_manylinux_x86_64
         path: dist/
@@ -65,12 +65,12 @@ jobs:
         #curl -LsSf https://astral.sh/uv/install.sh | sh
         #uv venv
         #source .venv/bin/activate
-        #uv pip install pytest "pyuppsala>=0.13.0"
+        #uv pip install pytest "pyuppsala>=0.13.2"
         #uv pip install ./dist/pybergshamra-*.whl
         #pytest tests/ -vvv
 
     #- name: Store wheels
-      #uses: actions/upload-artifact@v4
+      #uses: actions/upload-artifact@v7
       #with:
         #name: pybergshamra_manylinux_aarch64
         #path: dist/
@@ -85,7 +85,7 @@ jobs:
     #steps:
     #- uses: actions/checkout@v7
 
-    #- uses: actions/setup-python@v6
+    #- uses: actions/setup-python@v7
       #with:
         #allow-prereleases: true
         #python-version: "3.14"
@@ -99,7 +99,7 @@ jobs:
         #curl -LsSf https://astral.sh/uv/install.sh | sh
         #uv venv --python python3.14
         #source .venv/bin/activate
-        #uv pip install --upgrade "maturin>=1,<2" pytest "pyuppsala>=0.13.0"
+        #uv pip install --upgrade "maturin>=1,<2" pytest "pyuppsala>=0.13.2"
 
     #- name: Build wheel
       #run: |
@@ -118,7 +118,7 @@ jobs:
         #pytest tests/ -vvv
 
     #- name: Store wheels
-      #uses: actions/upload-artifact@v4
+      #uses: actions/upload-artifact@v7
       #with:
         #name: pybergshamra_macos_aarch64
         #path: target/wheels
@@ -133,7 +133,7 @@ jobs:
     #steps:
     #- uses: actions/checkout@v7
 
-    #- uses: actions/setup-python@v6
+    #- uses: actions/setup-python@v7
       #with:
         #allow-prereleases: true
         #python-version: "3.14"
@@ -153,12 +153,12 @@ jobs:
       #run: |
         #python -m venv venv
         #.\venv\Scripts\Activate.ps1
-        #pip install pytest "pyuppsala>=0.13.0"
+        #pip install pytest "pyuppsala>=0.13.2"
         #pip install pybergshamra --no-index --find-links target\wheels
         #pytest tests/ -vvv
 
     #- name: Store wheels
-      #uses: actions/upload-artifact@v4
+      #uses: actions/upload-artifact@v7
       #with:
         #name: pybergshamra_windows_amd64
         #path: target\wheels
@@ -175,7 +175,7 @@ jobs:
     #steps:
     #- uses: actions/checkout@v7
 
-    #- uses: actions/setup-python@v6
+    #- uses: actions/setup-python@v7
       #with:
         #allow-prereleases: true
         #python-version: "3.14"
@@ -198,12 +198,12 @@ jobs:
       #run: |
         #python -m venv venv
         #.\venv\Scripts\Activate.ps1
-        #pip install pytest "pyuppsala>=0.13.0"
+        #pip install pytest "pyuppsala>=0.13.2"
         #pip install pybergshamra --no-index --find-links target\wheels
         #pytest tests/ -vvv
 
     #- name: Store wheels
-      #uses: actions/upload-artifact@v4
+      #uses: actions/upload-artifact@v7
       #with:
         #name: pybergshamra_windows_aarch64
         #path: target\wheels
@@ -220,7 +220,7 @@ jobs:
       id-token: write
     steps:
     - name: Download all artifacts
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v8
       with:
         path: dist
         pattern: pybergshamra_*
